@@ -665,6 +665,72 @@ async function fetchGraphqlTweet(id: string, creds: TwitterCreds, get: GraphqlGe
   return p
 }
 
+// 公共嵌入接口漏报时，只向备用服务查询公开推文 ID。
+async function fetchPublicMirror(id: string, http: AxiosInstance): Promise<ParsedData | null> {
+  try {
+    const options = {
+      headers: { Authorization: null, Cookie: null },
+      timeout: 5000,
+      maxRedirects: 0,
+      validateStatus: () => true,
+    }
+    const fx = await http.get(`https://api.fxtwitter.com/status/${id}`, options).catch(() => null)
+    let tweet = fx?.data?.tweet
+    if (tweet?.author?.protected === true) return null
+    if (fx?.status !== 200 || String(tweet?.id) !== id || tweet.author?.protected !== false) {
+      const vx = await http.get(`https://api.vxtwitter.com/status/${id}`, options)
+      const post = vx.data
+      if (vx.status !== 200 || String(post?.tweetID) !== id || !post.user_screen_name) return null
+      const permalink = new URL(post.tweetURL)
+      if (!['x.com', 'twitter.com'].includes(permalink.hostname) || extractTweetId(permalink.pathname) !== id) return null
+      tweet = {
+        text: post.text, lang: post.lang, created_timestamp: post.date_epoch,
+        likes: post.likes, replies: post.replies,
+        author: { name: post.user_name, screen_name: post.user_screen_name },
+        media: { all: post.media_extended },
+      }
+    }
+
+    const p = baseParsed()
+    p.desc = cleanDesc(String(tweet.text || ''))
+    p.author = String(tweet.author.name || tweet.author.screen_name || '')
+    p.uid = String(tweet.author.screen_name || '')
+    p.lang = typeof tweet.lang === 'string' ? tweet.lang : undefined
+    p.publishTime = (Number(tweet.created_timestamp) || 0) * 1000
+    p.like = Number(tweet.likes) || 0
+    p.comment = Number(tweet.replies) || 0
+
+    const media = Array.isArray(tweet.media?.all) ? tweet.media.all : []
+    for (const item of media) {
+      if ((item?.type === 'photo' || item?.type === 'image') && isTwitterMediaUrl(item.url, 'pbs.twimg.com')) {
+        if (!p.images.includes(item.url)) p.images.push(item.url)
+      } else if ((item?.type === 'video' || item?.type === 'gif') && isTwitterMediaUrl(item.url, 'video.twimg.com')) {
+        if (p.videos.some(video => video.url === item.url)) continue
+        p.videos.push({ url: item.url, quality: (item.height || item.size?.height) ? `${item.height || item.size.height}P` : 'unknown' })
+        if (!p.video) {
+          p.video = item.url
+          if (isTwitterMediaUrl(item.thumbnail_url, 'pbs.twimg.com')) p.cover = item.thumbnail_url
+        }
+      }
+    }
+    p.cover ||= p.images[0] || ''
+    p.type = p.video ? 'video' : p.images.length ? 'image' : 'text'
+    return p.video || p.images.length || p.desc ? p : null
+  } catch {
+    return null
+  }
+}
+
+function isTwitterMediaUrl(value: unknown, hostname: string): value is string {
+  if (typeof value !== 'string') return false
+  try {
+    const url = new URL(value)
+    return url.protocol === 'https:' && url.host === hostname && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
 export async function parseTwitter(url: string, http: AxiosInstance, creds?: TwitterCreds, getGraphql?: GraphqlGetter): Promise<ParsedData> {
   const id = extractTweetId(url)
   if (!id) throw new Error('无法从 X 链接提取推文 ID')
@@ -676,13 +742,27 @@ export async function parseTwitter(url: string, http: AxiosInstance, creds?: Twi
     headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
     validateStatus: () => true,
   })
-  let res = await attempt()
+  let res: Awaited<ReturnType<typeof attempt>>
+  try {
+    res = await attempt()
+  } catch (err) {
+    if (!creds) {
+      const mirrored = await fetchPublicMirror(id, http)
+      if (mirrored) return mirrored
+    }
+    throw err
+  }
   if (res.status === 403 || res.status === 429) {
     await new Promise(resolve => setTimeout(resolve, 1200))
     res = await attempt()
   }
   if (res.status === 403 || res.status === 429) {
-    throw new Error(`X 公开接口被限流（HTTP ${res.status}）：请稍后重试`)
+    // 接口层拒绝不等于推文权限。只允许由备用服务确认公开的结果。
+    if (!creds && !res.data?.tombstone) {
+      const mirrored = await fetchPublicMirror(id, http)
+      if (mirrored) return mirrored
+    }
+    throw new Error(`X 公开接口暂不可用（HTTP ${res.status}）：请稍后重试`)
   }
   const tw = res.data
   if (tw && tw.__typename === 'Tweet' && tw.user) {
@@ -704,6 +784,11 @@ export async function parseTwitter(url: string, http: AxiosInstance, creds?: Twi
   // 2) tombstone（需登录）：回退到鉴权 GraphQL（TLS 指纹模拟）
   if (creds && creds.authToken && creds.ct0) {
     return fetchGraphqlTweet(id, creds, getGraphql || tlsGet, http)
+  }
+  // 明确的访问限制继续由原有逻辑处理；只补公共接口的缺失或临时错误。
+  if (!tw?.tombstone && (res.status === 200 || res.status === 404 || res.status >= 500)) {
+    const mirrored = await fetchPublicMirror(id, http)
+    if (mirrored) return mirrored
   }
   const reasonRaw = pick(tw?.tombstone?.text, tw?.tombstone?.name)
   throw new Error(`推文不可访问（可能需要登录、已被删除或为非公开内容）${reasonRaw ? '：' + reasonRaw : ''}`)
